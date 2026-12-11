@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,8 @@ import importlib.util
 
 SESSION_FILE = Path.home() / ".config" / "hypr" / "session.json"
 CONFIG_FILE = Path.home() / ".config" / "hypr-session" / "config.py"
+TERMINALS = {"alacritty", "kitty"}
+KNOWN_SHELLS = {"fish", "bash", "zsh", "sh", "dash", "tcsh", "ksh", "csh", "nu", "elvish", "xonsh"}
 
 try:
     # Try to import user-specific config
@@ -34,28 +37,34 @@ def get_clients():
     return json.loads(result.stdout)
 
 
-def get_child_pid(pid: int):
+def get_shell_children(pid: int):
+    """Get cwd and foreground command for each child process of a terminal."""
     try:
-        ps = (
-            subprocess.run(
-                ["ps", "--ppid", str(pid), "-o", "pid,comm="],
-                capture_output=True,
-                text=True,
-            )
-            .stdout.strip()
-            .splitlines()
-        )
-        if not ps:
-            return None
+        ps = subprocess.run(
+            ["ps", "--ppid", str(pid), "-o", "pid=,comm="],
+            capture_output=True, text=True,
+        ).stdout.strip().splitlines()
+        result = []
         for line in ps:
-            if "nvim" in line:
-                return int(line.split()[0])
-        for line in ps:
-            if any(sh in line for sh in ["zsh", "bash", "fish"]):
-                return int(line.split()[0])
-        return int(ps[0].split()[0])
+            parts = line.split()
+            if not parts:
+                continue
+            child_pid = int(parts[0])
+            comm = parts[1] if len(parts) > 1 else ""
+            # Skip kitty's internal shell-integration helper
+            if comm == "kitten":
+                continue
+            cwd = get_cwd(child_pid)
+            if comm in KNOWN_SHELLS:
+                # It's a shell — look at what command is running inside it
+                command = get_foreground_command(child_pid)
+            else:
+                # Direct program (e.g., nvim via `kitty -e nvim`) — use its own cmdline
+                command = read_cmdline(child_pid)
+            result.append({"cwd": cwd, "command": command})
+        return result
     except Exception:
-        return None
+        return []
 
 
 def get_cwd(pid: int):
@@ -65,24 +74,30 @@ def get_cwd(pid: int):
         return None
 
 
-def is_nvim_running(pid: int):
+def read_cmdline(pid: int):
+    """Read the command line of a process."""
     try:
-        children = (
-            subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
-            .stdout.strip()
-            .split()
-        )
-        for child in children:
-            comm = subprocess.run(
-                ["ps", "-p", child, "-o", "comm="], capture_output=True, text=True
-            ).stdout.strip()
-            if comm == "nvim":
-                return True
-            if is_nvim_running(int(child)):
-                return True
-        return False
+        with open(f"/proc/{pid}/cmdline", "r") as f:
+            cmdline = [arg for arg in f.read().split("\0") if arg]
+        return cmdline if cmdline else None
     except Exception:
-        return False
+        return None
+
+
+def get_foreground_command(pid: int):
+    """Get the command running inside a shell process, if any."""
+    try:
+        child = subprocess.run(
+            ["ps", "--ppid", str(pid), "-o", "pid="],
+            capture_output=True, text=True,
+        ).stdout.strip().split()
+        if not child or not child[0]:
+            return None
+        with open(f"/proc/{child[0]}/cmdline", "r") as f:
+            cmdline = [arg for arg in f.read().split("\0") if arg]
+        return cmdline if cmdline else None
+    except Exception:
+        return None
 
 
 def get_mpv_file(pid: int):
@@ -102,6 +117,8 @@ def get_mpv_file(pid: int):
 def save_session():
     clients = get_clients()
     session_data = []
+    _term_children = {}
+    _term_index = {}
 
     for c in clients:
         app_class = c.get("class")
@@ -112,22 +129,33 @@ def save_session():
         pid = c.get("pid")
         entry = {"class": app_class, "workspace": workspace}
 
-        if app_class.lower() == "alacritty" and pid:
-            child_pid = get_child_pid(pid)
-            cwd = get_cwd(child_pid or pid)
-            in_nvim = is_nvim_running(pid)
-            entry["cwd"] = cwd
-            entry["in_nvim"] = in_nvim
+        if app_class.lower() in TERMINALS and pid:
+            # Terminals like kitty may share a single PID across multiple windows.
+            # We enumerate all shell children once per PID, then assign each
+            # window the next child so every window gets its own cwd/nvim state.
+            if pid not in _term_children:
+                _term_children[pid] = get_shell_children(pid)
+                _term_index[pid] = 0
+
+            idx = _term_index[pid]
+            children = _term_children[pid]
+            if idx < len(children):
+                entry["cwd"] = children[idx]["cwd"]
+                entry["command"] = children[idx]["command"]
+            else:
+                entry["cwd"] = None
+                entry["command"] = None
+            _term_index[pid] = idx + 1
 
         elif app_class.lower() == "mpv" and pid:
             mpv_file = get_mpv_file(pid)
             entry["mpv_file"] = mpv_file
             entry["cwd"] = None
-            entry["in_nvim"] = False
+            entry["command"] = None
 
         else:
             entry["cwd"] = None
-            entry["in_nvim"] = False
+            entry["command"] = None
 
         session_data.append(entry)
 
@@ -138,7 +166,10 @@ def save_session():
     notify(f"Session saved ({len(session_data)} apps).")
 
 
-def restore_session():
+def restore_session(skip_open=False):
+    running_clients = get_clients()
+    running_classes = {c.get("class", "").lower() for c in running_clients}
+
     if not SESSION_FILE.exists():
         notify("No saved session found.", "critical")
         sys.exit(1)
@@ -152,16 +183,30 @@ def restore_session():
         app_class = entry["class"]
         workspace = entry.get("workspace", "1")
         cwd = entry.get("cwd")
-        in_nvim = entry.get("in_nvim", False)
+        command = entry.get("command")
 
-        if app_class.lower() == "alacritty":
+        # Backward compatibility: old sessions used in_nvim instead of command
+        if command is None and entry.get("in_nvim"):
+            command = ["nvim"]
+
+        # With --skip-open, skip apps that are already running.
+        # Terminals are exempt — they always allow multiple instances.
+        if skip_open and app_class.lower() in running_classes and app_class.lower() not in TERMINALS:
+            skipped += 1
+            continue
+
+        elif app_class.lower() in TERMINALS:
+            term = app_class.lower()
             if cwd and Path(cwd).exists():
-                if in_nvim:
-                    cmd = f"alacritty -e nvim '{cwd}'"
+                if command:
+                    cmd = f"{term} --working-directory '{cwd}' -e {shlex.join(command)}"
                 else:
-                    cmd = f"alacritty --working-directory '{cwd}'"
+                    cmd = f"{term} --working-directory '{cwd}'"
             else:
-                cmd = "alacritty"
+                if command:
+                    cmd = f"{term} -e {shlex.join(command)}"
+                else:
+                    cmd = term
 
         elif app_class.lower() == "mpv":
             mpv_file = entry.get("mpv_file")
@@ -199,14 +244,16 @@ def clear_session():
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        notify("Usage: hypr-session [save|restore|clear]")
+        notify("Usage: hypr-session [save|restore|clear] [--skip-open]")
         sys.exit(1)
 
     action = sys.argv[1].lower()
+    skip_open = "--skip-open" in sys.argv
+
     if action == "save":
         save_session()
     elif action == "restore":
-        restore_session()
+        restore_session(skip_open=skip_open)
     elif action == "clear":
         clear_session()
     else:
